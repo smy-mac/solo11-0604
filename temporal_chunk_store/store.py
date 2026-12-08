@@ -11,7 +11,7 @@ import threading
 import uuid
 
 from .format import (
-    BLOCK_LIMIT, HIGH, LOW, META, WAL_LIMIT, Corruption, canonical, channel,
+    BLOCK_LIMIT, HIGH, LOW, META, ROLLBACK_MAGIC, WAL_LIMIT, Corruption, canonical, channel,
     decode_block, document, encode_block, integer, read_document, read_frame, require,
 )
 
@@ -19,7 +19,11 @@ DISK_LIMIT = 256 << 20
 RESERVE = 4 << 20
 PENDING_LIMIT = 8192
 AUTO_CHECKPOINT = 1024
-OWNED = re.compile(r'(?:block|wal|checkpoint)-[0-9a-f]{32}|publish\.tmp|CURRENT')
+OWNED = re.compile(r'(?:block|wal|checkpoint|rollback)-[0-9a-f]{32}|publish\.tmp|CURRENT')
+CURRENT_KEYS = {'generation', 'checkpoint', 'base', 'wal', 'end', 'seq', 'floor'}
+# Error codes for the revocable-batch / rollback protocol.
+ROLLBACK_PENDING = 'rollback_pending'
+NO_ROLLBACK = 'no_rollback'
 
 
 class Rejected(ValueError):
@@ -39,6 +43,31 @@ def filename(prefix):
 
 def reference(name, prefix):
     return isinstance(name, str) and re.fullmatch(prefix + r'-[0-9a-f]{32}', name) is not None
+
+
+def valid_rollback_record(record, seq):
+    """Validate the checksummed pending-rollback document shape."""
+    require(type(record) is dict and set(record) == {'batch', 'points', 'later'})
+    require(integer(record['batch'], 1, seq))
+    points = record['points']
+    require(isinstance(points, list) and 1 <= len(points) <= 128)
+    seen = set()
+    for entry in points:
+        require(isinstance(entry, list) and len(entry) == 3)
+        name, time, pre = entry
+        require(channel(name) and integer(time) and (pre is None or integer(pre)))
+        key = (name, time)
+        require(key not in seen)
+        seen.add(key)
+    later = record['later']
+    require(isinstance(later, list) and len(later) <= PENDING_LIMIT)
+    seen_later = set()
+    for entry in later:
+        require(isinstance(entry, list) and len(entry) == 2)
+        key = (entry[0], entry[1])
+        require(channel(key[0]) and integer(key[1]) and key not in seen_later)
+        seen_later.add(key)
+    return record
 
 
 def operations(items, floor):
@@ -86,6 +115,10 @@ class Store:
         self.hook = hook or (lambda point: None)
         self.fatal = fatal or (lambda: None)
         self.poisoned = False
+        # Parsed pending-rollback record (dict) or None; the public
+        # Store.rollback() method shares the operation name, so the cache keeps
+        # a distinct attribute name.
+        self.rollback_info = None
         try:
             fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self._recover()
@@ -131,6 +164,9 @@ class Store:
 
     def _live(self):
         names = {'CURRENT', self.state['wal'], self.state['checkpoint']}
+        rollback = self.state.get('rollback')
+        if rollback:
+            names.add(rollback)
         names.update(block[0] for block in self.blocks)
         for view in self.views | self.readers.keys():
             names.update(block[0] for block in view.blocks)
@@ -151,14 +187,15 @@ class Store:
             self._new(checkpoint, document(b'TCK1', [0, 0, LOW, [], []]))
             self._sync_dir()
             self._publish(dict(generation=0, checkpoint=checkpoint, base=0, wal=wal,
-                               end=0, seq=0, floor=LOW))
+                               end=0, seq=0, floor=LOW, rollback=None))
         state = read_document(self.path / 'CURRENT', b'TCP1')
-        require(type(state) is dict and set(state) == {
-            'generation', 'checkpoint', 'base', 'wal', 'end', 'seq', 'floor'})
+        require(type(state) is dict and CURRENT_KEYS <= set(state) <= CURRENT_KEYS | {'rollback'})
         require(reference(state['wal'], 'wal') and reference(state['checkpoint'], 'checkpoint'))
         require(integer(state['seq'], 0, HIGH) and integer(state['base'], 0, state['seq'])
                 and integer(state['generation'], 0, HIGH) and integer(state['floor'])
                 and integer(state['end'], 0, WAL_LIMIT))
+        rollback_name = state.get('rollback')
+        require(rollback_name is None or reference(rollback_name, 'rollback'))
         generation, base, floor, channels, blocks = read_document(self.path / state['checkpoint'], b'TCK1')
         require(integer(generation, 0, HIGH) and integer(base, 0, HIGH)
                 and generation == state['generation'] and base == state['base'] and integer(floor))
@@ -186,6 +223,21 @@ class Store:
                 if tx[1] == 'retention':
                     require(integer(tx[2]) and tx[2] > floor)
                     floor = tx[2]
+                elif tx[1] == 'rollback':
+                    body = tx[2]
+                    require(type(body) is dict and set(body) == {'batch', 'restore'})
+                    require(integer(body['batch'], 1, seq))
+                    restore = body['restore']
+                    require(isinstance(restore, list) and len(restore) <= 128)
+                    for entry in restore:
+                        require(isinstance(entry, list) and len(entry) == 3)
+                        name, time, value = entry
+                        require(channel(name) and integer(time)
+                                and (value is None or integer(value)))
+                        require(time >= floor)
+                        pending.append((name, time, seq, value))
+                        names.add(name)
+                    require(len(names) <= 64 and len(pending) <= PENDING_LIMIT)
                 else:
                     require(tx[1] == 'write')
                     try:
@@ -199,7 +251,12 @@ class Store:
             if length != state['end']:
                 stream.truncate(state['end'])
                 os.fsync(stream.fileno())
+        rollback_record = None
+        if rollback_name is not None:
+            rollback_record = valid_rollback_record(
+                read_document(self.path / rollback_name, ROLLBACK_MAGIC), state['seq'])
         self.state, self.blocks, self.pending = state, tuple(blocks), tuple(pending)
+        self.rollback_info = rollback_record
         self.channels = names
         self._collect()
 
@@ -222,7 +279,33 @@ class Store:
         accept(count + self.reserve_blocks + blocks <= BLOCK_LIMIT,
                'block budget exhausted; release views or compact', 'capacity')
 
-    def _commit(self, expect, kind, value):
+    def _snapshot_keys(self, keys):
+        """Resolve committed values for exact keys at the current sequence.
+
+        A missing revision and a winning tombstone both resolve to ``None``
+        (the point does not exist). Block and pending revisions are merged by
+        commit sequence so compaction that folded away tombstones still yields
+        the correct pre-batch image.
+        """
+        wanted = set(keys)
+        latest = {}
+        for name, _offset, meta in self.blocks:
+            ch = meta[0]
+            for time, rev_seq, rev_value in decode_block(self.path / name, meta):
+                key = (ch, time)
+                if key in wanted and (key not in latest or latest[key][0] < rev_seq):
+                    latest[key] = (rev_seq, rev_value)
+        for ch, time, rev_seq, rev_value in self.pending:
+            key = (ch, time)
+            if key in wanted and (key not in latest or latest[key][0] < rev_seq):
+                latest[key] = (rev_seq, rev_value)
+        return {key: latest[key][1] if key in latest else None for key in wanted}
+
+    def _load_rollback(self, name):
+        return valid_rollback_record(read_document(self.path / name, ROLLBACK_MAGIC),
+                                     self.state['seq'])
+
+    def _commit(self, expect, kind, value, *, revocable=False, rollback_batch=None):
         with self.lock:
             state = self.state
             accept(not self.poisoned, 'store requires recovery', 'unavailable')
@@ -233,20 +316,82 @@ class Store:
             floor = state['floor']
             pending = self.pending
             names = self.channels
+            # Rollback registry evolution for this transaction.
+            rb_pointer = state.get('rollback')   # durable record name, or None
+            rb_next = rb_pointer                 # pointer to publish in CURRENT
+            rb_bytes = None                      # new TRB1 document to persist
+            rb_record = self.rollback_info       # cached parsed record
+            restore = None                       # rollback restore rows (for reply)
+
             if kind == 'write':
                 changes = operations(value, floor)
                 names = names | {name for name, _ in changes}
                 accept(len(names) <= 64, 'channel budget exhausted', 'capacity')
                 accept(len(pending) + len(changes) <= PENDING_LIMIT, 'pending budget exhausted', 'capacity')
                 pending += tuple((name, time, seq, val) for (name, time), val in changes.items())
-            else:
+                if revocable:
+                    # At most one pending revocable batch per data directory.
+                    accept(rb_pointer is None,
+                           'a revocable batch is already pending for this directory',
+                           ROLLBACK_PENDING)
+                    pre_image = self._snapshot_keys(changes.keys())
+                    points = [[ch, time, pre_image[(ch, time)]]
+                              for (ch, time) in sorted(changes)]
+                    rb_record = {'batch': seq, 'points': points, 'later': []}
+                    rb_bytes = document(ROLLBACK_MAGIC, rb_record)
+                    rb_next = filename('rollback')
+                elif rb_pointer is not None:
+                    # Every later successful write touches its points; record the
+                    # keys so rollback never overwrites them, even after the
+                    # delete markers are folded out by compaction.
+                    rb_record = self._load_rollback(rb_pointer)
+                    later = [list(key) for key in rb_record['later']]
+                    known = {tuple(key) for key in later}
+                    for key in sorted(changes):
+                        if key not in known:
+                            later.append([key[0], key[1]])
+                            known.add(key)
+                    rb_record['later'] = later
+                    rb_bytes = document(ROLLBACK_MAGIC, rb_record)
+                    rb_next = filename('rollback')
+            elif kind == 'retention':
                 accept(integer(value) and value > floor, 'retention must increase')
                 floor = value
+            elif kind == 'rollback':
+                accept(type(rollback_batch) is int and integer(rollback_batch),
+                       'invalid rollback batch sequence')
+                accept(rb_pointer is not None,
+                       'no pending revocable batch matches this directory', NO_ROLLBACK)
+                rb_record = self._load_rollback(rb_pointer)
+                accept(rb_record['batch'] == rollback_batch,
+                       f'pending revocable batch is sequence {rb_record["batch"]}',
+                       NO_ROLLBACK)
+                later = {tuple(key) for key in rb_record['later']}
+                restore = []
+                for ch, time, pre_value in rb_record['points']:
+                    # Only points still inside the current retention floor and
+                    # untouched by any later successful write are restored.
+                    if time < floor or (ch, time) in later:
+                        continue
+                    restore.append((ch, time, pre_value))
+                accept(len(pending) + len(restore) <= PENDING_LIMIT,
+                       'pending budget exhausted', 'capacity')
+                pending += tuple((ch, time, seq, val) for ch, time, val in restore)
+                value = {'batch': rollback_batch,
+                         'restore': [[ch, time, val] for ch, time, val in restore]}
+                rb_record = None
+                rb_next = None
+            else:
+                raise Rejected('invalid', 'unknown commit kind')
+
             record = document(b'TCW1', [seq, kind, value])
             end = state['end'] + len(record)
             accept(end <= WAL_LIMIT, 'WAL budget exhausted; checkpoint required', 'capacity')
-            self._budget(len(record))
+            self._budget(len(record) + (len(rb_bytes) if rb_bytes is not None else 0))
+            superseded_rollback = rb_pointer if rb_next != rb_pointer else None
             with self._durability():
+                if rb_bytes is not None:
+                    self._new(rb_next, rb_bytes)
                 with (self.path / state['wal']).open('ab', buffering=0) as out:
                     half = len(record) // 2
                     if out.write(record[:half]) != half:
@@ -256,18 +401,37 @@ class Store:
                         raise OSError('short WAL write')
                     os.fsync(out.fileno())
                 self.hook('wal_synced')
-                published = dict(state, end=end, seq=seq, floor=floor)
+                if kind == 'rollback':
+                    self.hook('rollback_before_publish')
+                published = dict(state, end=end, seq=seq, floor=floor, rollback=rb_next)
                 self._publish(published)
-                self.hook('write_published')
+                if kind == 'rollback':
+                    self.hook('rollback_published')
+                else:
+                    self.hook('write_published')
                 self.state, self.pending, self.channels = published, pending, names
+                self.rollback_info = rb_record
+                if superseded_rollback is not None:
+                    # The previous registry document is now unreferenced; the
+                    # rollback document itself is reclaimed once consumed.
+                    self._collect()
             self._auto_checkpoint()
-            return {'seq': seq, 'retention': floor}
+            result = {'seq': seq, 'retention': floor}
+            if kind == 'rollback':
+                result['rollback'] = rollback_batch
+                result['restored'] = len(restore)
+            elif revocable:
+                result['rollback'] = seq
+            return result
 
-    def write(self, expect, items):
-        return self._commit(expect, 'write', items)
+    def write(self, expect, items, *, revocable=False):
+        return self._commit(expect, 'write', items, revocable=revocable)
 
     def advance_retention(self, expect, time):
         return self._commit(expect, 'retention', time)
+
+    def rollback(self, expect, batch):
+        return self._commit(expect, 'rollback', None, rollback_batch=batch)
 
     def open_view(self):
         with self.lock:
@@ -473,8 +637,12 @@ class Store:
 
     def status(self, task=None):
         with self.lock:
+            rb = self.rollback_info
+            rollback = None if rb is None else {
+                'batch': rb['batch'], 'points': len(rb['points']), 'later': len(rb['later'])}
             return dict(seq=self.state['seq'], retention=self.state['floor'], generation=self.state['generation'],
                         active_views=len(self.views), wal_bytes=self.state['end'], blocks=len(self.blocks),
                         managed_bytes=sum(self._files().values()), compactions=self.compactions,
                         checkpoints=self.checkpoints, reclaimed=self.reclaimed, block_reads=self.block_reads,
+                        rollback=rollback,
                         task=self.last_job if task is None else self.completed.get(task), busy=None if self.job is None else self.job[0])

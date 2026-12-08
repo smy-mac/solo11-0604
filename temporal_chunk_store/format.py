@@ -11,6 +11,10 @@ BLOCK_LIMIT = 2048
 PAYLOAD = 65536
 META = 1 << 20
 HEADER = struct.Struct('>4sII')
+# TRB1 frames hold the persistent record of one pending revocable batch:
+# its commit sequence, the touched points with pre-batch images and the set
+# of points touched by later successful write batches.
+ROLLBACK_MAGIC = b'TRB1'
 
 
 class Corruption(ValueError):

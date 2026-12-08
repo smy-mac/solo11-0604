@@ -88,7 +88,16 @@ class Session:
             accept(task is None or (isinstance(task, str) and len(task) == 32), 'invalid task ID')
             return store.status(task)
         if op == 'write':
-            return store.write(obj.get('expect'), obj.get('items'))
+            revocable = obj.get('revocable', False)
+            if 'mark' in obj:
+                accept(obj.get('mark') == 'revocable', 'invalid write mark')
+                revocable = True
+            accept(type(revocable) is bool, 'invalid revocable flag')
+            return store.write(obj.get('expect'), obj.get('items'), revocable=revocable)
+        if op == 'rollback':
+            batch = obj.get('batch', obj.get('batch_seq', obj.get('seq')))
+            accept(batch is not None, 'rollback requires the pending batch sequence')
+            return store.rollback(obj.get('expect'), batch)
         if op == 'advance_retention':
             return store.advance_retention(obj.get('expect'), obj.get('time'))
         if op == 'open_view':
