@@ -158,6 +158,36 @@ def test_suite(timeout):
                 stderr=stderr.decode(errors='replace'))
 
 
+def inspection_drill(timeout):
+    """Run the independent-read-only-entry online drill (warmup + 3 runs + replays)."""
+    command = PYTHON + ['tools/verify_inspection.py']
+    with subprocess.Popen(command, cwd=ROOT, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as drill:
+        try:
+            stdout, stderr = drill.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(drill.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = drill.communicate()
+            return dict(command=command, exit=drill.returncode, timed_out=True,
+                        stdout=stdout.decode(errors='replace'),
+                        stderr=stderr.decode(errors='replace'))
+    text = stdout.decode(errors='replace')
+    report = None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith('{') and '"systems-inspection-drill-v1"' in line:
+            try:
+                report = json.loads(line)
+                break
+            except ValueError:
+                continue
+    return dict(command=command, exit=drill.returncode, stdout=text,
+                stderr=stderr.decode(errors='replace'), report=report)
+
+
 def alarm(*args):
     raise TimeoutError('baseline deadline exceeded')
 
@@ -208,6 +238,23 @@ def main():
                 result = workload(root / f'round-{index}', plan)
                 report['rounds'].append(dict(warmup=index == 0, **result))
                 report['checks'].append(dict(name=name, passed=True))
+            name = 'independent read-only inspection drill: seq-32 snapshot, SIGSTOP stability, SIGKILL replay, pin reclamation and corruption'
+            signal.alarm(min(240, max(1, int(600 - (time.monotonic() - began)))))
+            drill = inspection_drill(240)
+            report['inspection_drill'] = dict(
+                exit=drill['exit'], timed_out=drill.get('timed_out', False),
+                summary=(drill.get('report') or {}).get('checks_summary'),
+                all_passed=(drill.get('report') or {}).get('all_passed'),
+                elapsed=(drill.get('report') or {}).get('elapsed_seconds'),
+                resource_peak=(drill.get('report') or {}).get('resource_peak'),
+                error=(drill.get('report') or {}).get('error'),
+                stderr_tail=drill['stderr'][-2000:])
+            drill_ok = (drill['exit'] == 0 and not drill.get('timed_out')
+                        and bool((drill.get('report') or {}).get('all_passed')))
+            report['checks'].append(dict(name=name, passed=drill_ok))
+            assert drill_ok, f'inspection drill failed: exit={drill["exit"]} ' \
+                            f'error={report["inspection_drill"]["error"]} ' \
+                            f'stderr={drill["stderr"][-1000:]}'
             name = 'finite performance and direct service peak RSS'
             values = report['rounds'][1:]
             throughput = statistics.median(x['throughput'] for x in values)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import selectors
 import signal
 
@@ -19,6 +20,10 @@ from inherited import InheritedStream
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = [sys.executable or str(Path(sys.base_exec_prefix) / "bin" / "python3"), '-B']
+
+INSPECT_SEED = 20261208
+SIGNED64_LOW = -(1 << 63)
+SIGNED64_HIGH = (1 << 63) - 1
 
 
 def transport():
@@ -164,6 +169,120 @@ class RemoteClient(Process):
 
     def __exit__(self, *exc):
         self.finish()
+
+
+class InspectorProcess(Process):
+    """An independent ``python -m temporal_chunk_store inspect`` process.
+
+    The first stdout line is the readiness record carrying the view id,
+    committed sequence and retention floor.  Subsequent JSON-lines requests
+    and responses are correlated by strict ordering (one outstanding call).
+    """
+
+    def __init__(self, directory, *args, **kwargs):
+        super().__init__(['-m', 'temporal_chunk_store', 'inspect', '--dir', str(directory)],
+                         *args, **kwargs)
+        self.info = json.loads(self.line())
+        if not self.info.get('ok') or not self.info.get('ready'):
+            self.finish(signal.SIGKILL, None)
+            raise RuntimeError(f'inspector failed to open view: {self.info}')
+        self.view = self.info['view']
+        self.seq = self.info['seq']
+        self.retention = self.info['retention']
+
+    def request(self, obj):
+        self.child.stdin.write(json.dumps(obj).encode() + b'\n')
+        return json.loads(self.line())
+
+    def scan(self, **kwargs):
+        kwargs.setdefault('view', self.view)
+        return self.request(dict(op='scan', **kwargs))
+
+    def status(self):
+        return self.request(dict(op='status', view=self.view))
+
+    def close_view(self):
+        return self.request(dict(op='close_view', view=self.view))
+
+    def _state(self):
+        try:
+            text = Path(f'/proc/{self.pid}/stat').read_text()
+        except OSError:
+            return 'gone'
+        return text[text.rfind(')') + 2:].split()[0]
+
+    def stop(self, deadline=10):
+        os.kill(self.pid, signal.SIGSTOP)
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            if self._state() in ('T', 't'):
+                return
+            time.sleep(0.005)
+        raise TimeoutError('inspector did not stop')
+
+    def cont(self):
+        os.kill(self.pid, signal.SIGCONT)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if self._state() not in ('T', 't'):
+                return
+            time.sleep(0.005)
+        raise TimeoutError('inspector did not resume')
+
+    def kill(self):
+        self.finish(signal.SIGKILL, -signal.SIGKILL)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.child.returncode is None:
+            try:
+                self.close_view()
+            except Exception:
+                pass
+            self.finish()
+
+
+def drill_workload():
+    """Exact online-drill seed from the task specification.
+
+    One ``random.Random(INSPECT_SEED)`` instance draws the 4,096 values for
+    channels c0..c7 in order and times -256..255 within each channel; the
+    flattened operation stream is split into 128-point batches (32 batches,
+    commits 1..32).  The follow-up edit batch (commit 33) sets c0 t=1 to
+    700 and deletes c0 t=2; advancing retention to 0 is commit 34.
+    """
+    rng = random.Random(INSPECT_SEED)
+    values = [rng.randrange(SIGNED64_LOW, SIGNED64_HIGH + 1) for _ in range(4096)]
+    channels = [f'c{i}' for i in range(8)]
+    flat = []
+    for ci, ch in enumerate(channels):
+        for t in range(-256, 256):
+            flat.append(put(ch, t, values[ci * 512 + (t + 256)]))
+    batches = [flat[off:off + 128] for off in range(0, len(flat), 128)]
+    c0_original = [[ 'c0', t, values[t + 256]] for t in range(-256, 256)]
+    c0_seq33 = []
+    for row in c0_original:
+        if row[1] == 2:
+            continue
+        value = 700 if row[1] == 1 else row[2]
+        c0_seq33.append(['c0', row[1], value])
+    c0_floor0 = [row for row in c0_seq33 if row[1] >= 0]
+    edit = [put('c0', 1, 700), delete('c0', 2)]
+    return dict(values=values, batches=batches, edit=edit,
+                c0_original=c0_original, c0_seq33=c0_seq33, c0_floor0=c0_floor0)
+
+
+def hash_managed(directory):
+    """Hash CURRENT and every WAL/block/checkpoint file (pin metadata excluded)."""
+    directory = Path(directory)
+    result = {}
+    for pattern in ('CURRENT', 'wal-*', 'block-*', 'checkpoint-*'):
+        for path in sorted(directory.glob(pattern)):
+            if path.is_file():
+                result[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
 
 
 def rpc(client, op, **args):

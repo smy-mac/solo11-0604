@@ -10,10 +10,14 @@ import re
 import threading
 import uuid
 
+from .errors import Rejected, accept
 from .format import (
     BLOCK_LIMIT, HIGH, LOW, META, WAL_LIMIT, Corruption, canonical, channel,
-    decode_block, document, encode_block, integer, read_document, read_frame, require,
+    decode_block, document, encode_block, integer, read_document, read_frame,
+    reference, require,
 )
+from .pins import live_pin_count, live_pinned_blocks
+from .scan import scan_snapshot
 
 DISK_LIMIT = 256 << 20
 RESERVE = 4 << 20
@@ -22,23 +26,8 @@ AUTO_CHECKPOINT = 1024
 OWNED = re.compile(r'(?:block|wal|checkpoint)-[0-9a-f]{32}|publish\.tmp|CURRENT')
 
 
-class Rejected(ValueError):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
-
-
-def accept(condition, message, code='invalid'):
-    if not condition:
-        raise Rejected(code, message)
-
-
 def filename(prefix):
     return prefix + '-' + uuid.uuid4().hex
-
-
-def reference(name, prefix):
-    return isinstance(name, str) and re.fullmatch(prefix + r'-[0-9a-f]{32}', name) is not None
 
 
 def operations(items, floor):
@@ -137,7 +126,11 @@ class Store:
         return names
 
     def _collect(self):
-        live = self._live() | self.candidates
+        # live_pinned_blocks probes the reader registry and removes pin records
+        # whose inspector process is gone (SIGKILL/crash); blocks still named
+        # by a held pin are retained even when no server view references them.
+        pinned = live_pinned_blocks(self.path)
+        live = self._live() | self.candidates | pinned
         for name in self._files().keys() - live:
             (self.path / name).unlink()
             self.reclaimed += 1
@@ -293,47 +286,11 @@ class Store:
             self.readers[view] += 1
         reads = 0
         try:
-            lower = max(view.floor, LOW if start is None else start)
-            upper = HIGH + 1 if end is None else end
-            if lower >= upper:
-                return [], False
-            selected = None if channels is None else set(channels)
-
-            def wanted(name, lo, hi):
-                return ((selected is None or name in selected) and lo < upper and hi >= lower
-                        and (after is None or (name, hi) > after))
-
-            groups = defaultdict(lambda: ([], []))
-            for name, _, meta in view.blocks:
-                ch, win, _, lo, hi, *_ = meta
-                if wanted(ch, lo, hi):
-                    groups[ch, win][0].append((name, meta))
-            for ch, time, seq, value in view.pending:
-                if wanted(ch, time, time):
-                    groups[ch, time // 1024][1].append((time, seq, value))
-            output = []
-            for ch, win in sorted(groups):
-                blocks, pending = groups[ch, win]
-                latest = {}
-
-                def merge(rows):
-                    for time, seq, value in rows:
-                        if (lower <= time < upper and seq <= view.seq and
-                                (after is None or (ch, time) > after) and
-                                (time not in latest or latest[time][0] < seq)):
-                            latest[time] = (seq, value)
-
-                for name, meta in blocks:
-                    reads += 1
-                    merge(decode_block(self.path / name, meta))
-                merge(pending)
-                for time in sorted(latest):
-                    value = latest[time][1]
-                    if value is not None:
-                        if len(output) == limit:
-                            return output, True
-                        output.append([ch, time, value])
-            return output, False
+            rows, more, reads = scan_snapshot(
+                self.path, seq=view.seq, floor=view.floor, blocks=view.blocks,
+                pending=view.pending, channels=channels, start=start, end=end,
+                limit=limit, after=after)
+            return rows, more
         finally:
             with self.lock:
                 self.block_reads += reads
@@ -473,8 +430,10 @@ class Store:
 
     def status(self, task=None):
         with self.lock:
+            pinned_blocks = live_pinned_blocks(self.path)
             return dict(seq=self.state['seq'], retention=self.state['floor'], generation=self.state['generation'],
                         active_views=len(self.views), wal_bytes=self.state['end'], blocks=len(self.blocks),
                         managed_bytes=sum(self._files().values()), compactions=self.compactions,
                         checkpoints=self.checkpoints, reclaimed=self.reclaimed, block_reads=self.block_reads,
+                        inspect_pins=live_pin_count(self.path), pinned_blocks=len(pinned_blocks),
                         task=self.last_job if task is None else self.completed.get(task), busy=None if self.job is None else self.job[0])

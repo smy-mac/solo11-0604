@@ -22,6 +22,10 @@ def require(condition):
         raise Corruption('invalid disk structure or checksum')
 
 
+def reference(name, prefix):
+    return isinstance(name, str) and re.fullmatch(prefix + r'-[0-9a-f]{32}', name) is not None
+
+
 def integer(value, low=LOW, high=HIGH):
     return type(value) is int and low <= value <= high
 
