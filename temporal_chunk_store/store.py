@@ -64,6 +64,8 @@ class View:
     floor: int
     blocks: tuple
     pending: tuple
+    id_to_name: dict
+    legacy: dict
 
 
 class Store:
@@ -142,6 +144,23 @@ class Store:
             (self.path / name).unlink()
             self.reclaimed += 1
 
+    def _block_cid(self, meta):
+        """Stable channel ID of a block; legacy blocks infer it from their label."""
+        return meta[7] if len(meta) == 8 else self.legacy[meta[0]]
+
+    def _registry(self, entries):
+        require(isinstance(entries, list))
+        if entries and all(isinstance(entry, str) for entry in entries):
+            require(len(entries) <= 64 and all(map(channel, entries)) and len(set(entries)) == len(entries))
+            return tuple((index + 1, entry) for index, entry in enumerate(entries))
+        require(all(isinstance(entry, list) and len(entry) == 2 and integer(entry[0], 1, HIGH)
+                    and channel(entry[1]) for entry in entries))
+        pairs = tuple(entries)
+        ids = [entry[0] for entry in pairs]
+        require(len(pairs) <= 64 and len(set(ids)) == len(ids)
+                and len({entry[1] for entry in pairs}) == len(pairs))
+        return tuple(pairs)
+
     def _recover(self):
         files = self._files()
         if 'CURRENT' not in files:
@@ -159,17 +178,28 @@ class Store:
         require(integer(state['seq'], 0, HIGH) and integer(state['base'], 0, state['seq'])
                 and integer(state['generation'], 0, HIGH) and integer(state['floor'])
                 and integer(state['end'], 0, WAL_LIMIT))
-        generation, base, floor, channels, blocks = read_document(self.path / state['checkpoint'], b'TCK1')
+        generation, base, floor, registry_entries, blocks = read_document(
+            self.path / state['checkpoint'], b'TCK1')
         require(integer(generation, 0, HIGH) and integer(base, 0, HIGH)
                 and generation == state['generation'] and base == state['base'] and integer(floor))
-        require(isinstance(channels, list) and len(channels) <= 64 and all(map(channel, channels)))
-        names = set(channels)
-        require(len(names) == len(channels) and isinstance(blocks, list) and len(blocks) <= BLOCK_LIMIT)
+        registry = self._registry(registry_entries)
+        id_to_name = {cid: name for cid, name in registry}
+        name_to_id = {name: cid for cid, name in registry}
+        next_cid = max(id_to_name, default=0) + 1
+        known_names = set(name_to_id)
+        # Legacy checkpoints only stored labels. Their blocks keep seven-field
+        # metas on disk and resolve their incarnation ID through this map.
+        legacy = {name: cid for cid, name in registry}
+        names = set(name_to_id)
+        require(isinstance(blocks, list) and len(blocks) <= BLOCK_LIMIT)
         seen = set()
         for entry in blocks:
             name, offset, meta = entry
             require(reference(name, 'block') and name not in seen and integer(offset, 0, 0))
-            require(isinstance(meta, list) and len(meta) == 7 and channel(meta[0]) and meta[0] in names)
+            require(isinstance(meta, list) and len(meta) in (7, 8) and channel(meta[0])
+                    and meta[0] in names)
+            if len(meta) == 8:
+                require(integer(meta[7], 1, HIGH) and meta[7] in id_to_name)
             rows = decode_block(self.path / name, meta)
             require(rows[-1][1] <= base and meta[6] <= base)
             seen.add(name)
@@ -186,21 +216,42 @@ class Store:
                 if tx[1] == 'retention':
                     require(integer(tx[2]) and tx[2] > floor)
                     floor = tx[2]
+                elif tx[1] == 'rename':
+                    require(isinstance(tx[2], list) and len(tx[2]) == 2
+                            and all(map(channel, tx[2])))
+                    source, target = tx[2]
+                    require(source in name_to_id and target not in name_to_id)
+                    cid = name_to_id.pop(source)
+                    name_to_id[target] = cid
+                    id_to_name[cid] = target
+                    known_names.add(target)
+                    names.discard(source)
+                    names.add(target)
                 else:
                     require(tx[1] == 'write')
                     try:
                         changes = operations(tx[2], floor)
                     except Rejected as exc:
                         raise Corruption('invalid committed operation') from exc
-                    names.update(name for name, _ in changes)
-                    pending.extend((name, time, seq, value) for (name, time), value in changes.items())
-                    require(len(names) <= 64 and len(pending) <= PENDING_LIMIT)
+                    for name in {name for name, _ in changes}:
+                        if name not in name_to_id:
+                            name_to_id[name] = next_cid
+                            id_to_name[next_cid] = name
+                            known_names.add(name)
+                            names.add(name)
+                            next_cid += 1
+                    pending.extend((name_to_id[name], name, time, seq, value)
+                                   for (name, time), value in changes.items())
+                    require(len(pending) <= PENDING_LIMIT)
             require(seq == state['seq'] and floor == state['floor'])
             if length != state['end']:
                 stream.truncate(state['end'])
                 os.fsync(stream.fileno())
         self.state, self.blocks, self.pending = state, tuple(blocks), tuple(pending)
         self.channels = names
+        self.id_to_name, self.name_to_id = id_to_name, name_to_id
+        self.next_cid, self.legacy = next_cid, legacy
+        self.known_names = known_names
         self._collect()
 
     @contextmanager
@@ -233,16 +284,43 @@ class Store:
             floor = state['floor']
             pending = self.pending
             names = self.channels
+            id_to_name, name_to_id = dict(self.id_to_name), dict(self.name_to_id)
+            next_cid = self.next_cid
+            known_names = set(self.known_names)
             if kind == 'write':
                 changes = operations(value, floor)
-                names = names | {name for name, _ in changes}
-                accept(len(names) <= 64, 'channel budget exhausted', 'capacity')
+                # At most 64 channel names coexist live. Re-registering a name
+                # freed by an earlier rename reuses its allocation and never
+                # raises the live count; only never-seen names consume slots,
+                # so the budget is live names plus genuinely fresh names.
+                new_names = {name for name, _ in changes if name not in name_to_id}
+                fresh = new_names - known_names
+                accept(len(name_to_id) + len(fresh) <= 64,
+                       'channel budget exhausted', 'capacity')
+                for name in sorted(new_names):
+                    name_to_id[name] = next_cid
+                    id_to_name[next_cid] = name
+                    known_names.add(name)
+                    next_cid += 1
+                names = set(name_to_id)
                 accept(len(pending) + len(changes) <= PENDING_LIMIT, 'pending budget exhausted', 'capacity')
-                pending += tuple((name, time, seq, val) for (name, time), val in changes.items())
+                pending += tuple((name_to_id[name], name, time, seq, val)
+                                 for (name, time), val in changes.items())
+            elif kind == 'rename':
+                accept(isinstance(value, tuple) and len(value) == 2 and all(map(channel, value)),
+                       'invalid channel rename', 'invalid')
+                source, target = value
+                accept(source != target and target not in names, 'target channel already registered', 'invalid')
+                accept(source in names, 'source channel is not registered', 'invalid')
+                cid = name_to_id.pop(source)
+                name_to_id[target] = cid
+                id_to_name[cid] = target
+                known_names.add(target)
+                names = (names - {source}) | {target}
             else:
                 accept(integer(value) and value > floor, 'retention must increase')
                 floor = value
-            record = document(b'TCW1', [seq, kind, value])
+            record = document(b'TCW1', [seq, kind, value if kind != 'rename' else list(value)])
             end = state['end'] + len(record)
             accept(end <= WAL_LIMIT, 'WAL budget exhausted; checkpoint required', 'capacity')
             self._budget(len(record))
@@ -256,15 +334,24 @@ class Store:
                         raise OSError('short WAL write')
                     os.fsync(out.fileno())
                 self.hook('wal_synced')
+                if kind == 'rename':
+                    self.hook('rename_durable')
                 published = dict(state, end=end, seq=seq, floor=floor)
                 self._publish(published)
                 self.hook('write_published')
+                if kind == 'rename':
+                    self.hook('rename_published')
                 self.state, self.pending, self.channels = published, pending, names
+                self.id_to_name, self.name_to_id, self.next_cid = id_to_name, name_to_id, next_cid
+                self.known_names = known_names
             self._auto_checkpoint()
             return {'seq': seq, 'retention': floor}
 
     def write(self, expect, items):
         return self._commit(expect, 'write', items)
+
+    def rename_channel(self, expect, source, target):
+        return self._commit(expect, 'rename', (source, target))
 
     def advance_retention(self, expect, time):
         return self._commit(expect, 'retention', time)
@@ -272,7 +359,8 @@ class Store:
     def open_view(self):
         with self.lock:
             accept(len(self.views | self.readers.keys()) < 8, 'view limit reached', 'capacity')
-            view = View(self.state['seq'], self.state['floor'], self.blocks, self.pending)
+            view = View(self.state['seq'], self.state['floor'], self.blocks, self.pending,
+                        dict(self.id_to_name), dict(self.legacy))
             self.views.add(view)
             return view
 
@@ -298,30 +386,35 @@ class Store:
             if lower >= upper:
                 return [], False
             selected = None if channels is None else set(channels)
+            wanted_ids = None
+            if selected is not None:
+                wanted_ids = {cid for cid, label in view.id_to_name.items() if label in selected}
 
-            def wanted(name, lo, hi):
-                return ((selected is None or name in selected) and lo < upper and hi >= lower
-                        and (after is None or (name, hi) > after))
+            def wanted(cid, lo, hi):
+                return ((wanted_ids is None or cid in wanted_ids) and lo < upper and hi >= lower
+                        and (after is None or (view.id_to_name[cid], hi) > after))
 
             groups = defaultdict(lambda: ([], []))
             for name, _, meta in view.blocks:
-                ch, win, _, lo, hi, *_ = meta
-                if wanted(ch, lo, hi):
-                    groups[ch, win][0].append((name, meta))
-            for ch, time, seq, value in view.pending:
-                if wanted(ch, time, time):
-                    groups[ch, time // 1024][1].append((time, seq, value))
+                cid = meta[7] if len(meta) == 8 else view.legacy[meta[0]]
+                _, win, _, lo, hi, *_ = meta
+                if wanted(cid, lo, hi):
+                    groups[cid, win][0].append((name, meta))
+            for cid, _label, time, revision, value in view.pending:
+                if wanted(cid, time, time):
+                    groups[cid, time // 1024][1].append((time, revision, value))
             output = []
-            for ch, win in sorted(groups):
-                blocks, pending = groups[ch, win]
+            for cid, win in sorted(groups, key=lambda key: (view.id_to_name[key[0]], key[1])):
+                ch = view.id_to_name[cid]
+                blocks, pending = groups[cid, win]
                 latest = {}
 
                 def merge(rows):
-                    for time, seq, value in rows:
-                        if (lower <= time < upper and seq <= view.seq and
+                    for time, revision, value in rows:
+                        if (lower <= time < upper and revision <= view.seq and
                                 (after is None or (ch, time) > after) and
-                                (time not in latest or latest[time][0] < seq)):
-                            latest[time] = (seq, value)
+                                (time not in latest or latest[time][0] < revision)):
+                            latest[time] = (revision, value)
 
                 for name, meta in blocks:
                     reads += 1
@@ -386,22 +479,29 @@ class Store:
     def _maintain(self, kind, partition):
         with self.lock:
             source, blocks = self.state, self.blocks
-            names = sorted(self.channels)
+            id_to_name, name_to_id = dict(self.id_to_name), dict(self.name_to_id)
             groups = defaultdict(list)
             removed = []
             if kind == 'checkpoint':
-                for ch, time, seq, value in self.pending:
-                    groups[ch, time // 1024].append((time, seq, value))
+                for cid, _label, time, seq, value in self.pending:
+                    groups[cid, time // 1024].append((time, seq, value))
                 if not groups and source['base'] == source['seq']:
                     return {'changed': False}
                 count = sum((len(rows) + 1023) // 1024 for rows in groups.values())
                 reserve = WAL_LIMIT
             else:
+                selected = None
+                if partition is not None:
+                    label, window = partition
+                    selected = (name_to_id[label], window) if label in name_to_id else None
                 by_key = defaultdict(list)
                 for entry in blocks:
-                    by_key[tuple(entry[2][:2])].append(entry)
-                for key, entries in sorted(by_key.items()):
-                    if partition is not None and key != partition:
+                    meta = entry[2]
+                    cid = meta[7] if len(meta) == 8 else self.legacy[meta[0]]
+                    by_key[cid, meta[1]].append(entry)
+                for key, entries in sorted(by_key.items(),
+                                           key=lambda item: (id_to_name[item[0][0]], item[0][1])):
+                    if selected is not None and key != selected:
                         continue
                     intervals = sorted((entry[2][3], entry[2][4]) for entry in entries)
                     overlaps = any(left[1] >= right[0] for left, right in zip(intervals, intervals[1:]))
@@ -431,18 +531,23 @@ class Store:
             groups[partition] = [(time, seq, value) for time, (seq, value) in latest.items()
                                  if time >= source['floor'] and value is not None]
         next_blocks = [entry for entry in blocks if entry not in removed]
-        for (ch, window), rows in sorted(groups.items()):
+        for (cid, window), rows in sorted(groups.items(),
+                                          key=lambda item: (id_to_name[item[0][0]], item[0][1])):
             rows.sort()
+            label = id_to_name[cid]
             for offset in range(0, len(rows), 1024):
-                meta, data = encode_block(ch, window, rows[offset:offset + 1024])
+                meta, data = encode_block(label, window, rows[offset:offset + 1024], cid)
                 next_blocks.append([create('block', data), 0, meta])
         generation = source['generation'] + 1
         base = source['seq'] if kind == 'checkpoint' else source['base']
         if kind == 'compact':
-            _, _, floor, names, _ = read_document(self.path / source['checkpoint'], b'TCK1')
+            _, _, floor, registry_entries, _ = read_document(
+                self.path / source['checkpoint'], b'TCK1')
         else:
             floor = source['floor']
-        checkpoint = create('checkpoint', document(b'TCK1', [generation, base, floor, names, next_blocks]))
+        registry = sorted((cid, label) for cid, label in id_to_name.items())
+        checkpoint = create('checkpoint', document(b'TCK1', [generation, base, floor,
+                                                             registry, next_blocks]))
         self._sync_dir()
         self.hook(kind + '_built')
         with self.lock, self._durability():
@@ -462,7 +567,7 @@ class Store:
             self.hook(kind + '_published')
             self.state, self.blocks = published, tuple(next_blocks)
             if kind == 'checkpoint':
-                self.pending = tuple(row for row in self.pending if row[2] > base)
+                self.pending = tuple(row for row in self.pending if row[3] > base)
                 self.checkpoints += 1
             else:
                 self.compactions += 1

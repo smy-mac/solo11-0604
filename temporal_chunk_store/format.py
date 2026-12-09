@@ -77,7 +77,7 @@ def signed(value):
     return (value >> 1) ^ -(value & 1)
 
 
-def encode_block(name, window, rows):
+def encode_block(name, window, rows, channel_id):
     payload = bytearray()
     previous = 0
     for index, (time, seq, value) in enumerate(rows):
@@ -88,8 +88,11 @@ def encode_block(name, window, rows):
             payload += varint(zigzag(value))
         previous = time
     require(len(payload) <= PAYLOAD and 0 < len(rows) <= 1024)
+    require(integer(channel_id, 1, HIGH))
+    # The eighth field is the stable channel incarnation ID. Seven-field
+    # metas remain valid on disk for directories written before renames.
     meta = [name, window, len(rows), rows[0][0], rows[-1][0],
-            min(row[1] for row in rows), max(row[1] for row in rows)]
+            min(row[1] for row in rows), max(row[1] for row in rows), channel_id]
     header = canonical(meta)
     return meta, frame(b'TCB1', struct.pack('>H', len(header)) + header + payload)
 
@@ -103,7 +106,10 @@ def decode_block(path, expected):
     require(0 < size <= 512 and size + 2 <= len(body))
     meta = json.loads(body[2:2 + size])
     require(canonical(meta) == canonical(expected))
-    name, window, count, first, last, seq_min, seq_max = meta
+    require(len(meta) in (7, 8))
+    if len(meta) == 8:
+        require(integer(meta[7], 1, HIGH))
+    name, window, count, first, last, seq_min, seq_max = meta[:7]
     require(channel(name) and integer(window, LOW // 1024, HIGH // 1024))
     require(integer(count, 1, 1024) and integer(first) and integer(last))
     require(integer(seq_min, 1, HIGH) and integer(seq_max, seq_min, HIGH))

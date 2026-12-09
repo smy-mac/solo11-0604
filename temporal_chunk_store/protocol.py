@@ -89,6 +89,10 @@ class Session:
             return store.status(task)
         if op == 'write':
             return store.write(obj.get('expect'), obj.get('items'))
+        if op == 'rename':
+            source, target = obj.get('from'), obj.get('to')
+            accept(channel(source) and channel(target), 'invalid channel name')
+            return store.rename_channel(obj.get('expect'), source, target)
         if op == 'advance_retention':
             return store.advance_retention(obj.get('expect'), obj.get('time'))
         if op == 'open_view':

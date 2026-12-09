@@ -44,7 +44,15 @@ def main():
     def hook(name):
         if name in point.split(','):
             reached = marker if ',' not in point else marker.with_name(name)
-            reached.touch(exist_ok=False)
+            # An optional gate file switches this barrier to arm mode: while
+            # the gate exists but the arm file is absent the barrier passes,
+            # letting auto-checkpoints run; creating the arm file enables the
+            # pause. Without a gate the historical always-pause behavior holds.
+            gate = marker.with_name(name + '.gate')
+            arm = marker.with_name(name + '.arm')
+            if gate.exists() and not arm.exists():
+                return
+            reached.touch(exist_ok=True)
             limit = time.monotonic() + 15
             while not reached.with_suffix('.release').exists():
                 if time.monotonic() > limit:

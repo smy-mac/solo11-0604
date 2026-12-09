@@ -37,7 +37,7 @@ class StorageTests(unittest.TestCase):
                 task(cli, 'checkpoint')
                 # Independently construct the exact persisted row for the
                 # batch's final operation at the negative window boundary.
-                expected_header = b'["a",-1,1,-1024,-1024,1,1]'
+                expected_header = b'["a",-1,1,-1024,-1024,1,1,1]'
                 expected_body = struct.pack('>H', len(expected_header)) + expected_header + bytes.fromhex('ff0f010109')
                 expected_block = struct.pack('>4sII', b'TCB1', len(expected_body), zlib.crc32(expected_body)) + expected_body
                 self.assertIn(expected_block, [p.read_bytes() for p in path.glob('block-*')])
